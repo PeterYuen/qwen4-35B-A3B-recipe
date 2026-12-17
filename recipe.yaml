@@ -1,0 +1,69 @@
+# The one and only config. run.sh reads THIS — there is nothing else to configure.
+# Flag mapping: `name: value` -> --name value | `name: true` -> --name | `name: false` -> omitted.
+
+server:
+  image: myllmbox/qwen4-35b-a3b-vllm:v1.2       # pinned public tag (digest in README)
+  cpuset: "5-9,15-19"                           # the GB10's 10 Cortex-X925 3.9GHz cores (0-4,10-14 are 2.8GHz A725)
+  # model: benthecarman/Qwen4-35B-A3B-uncensored-NVFP4   # RadixArk's NVFP4 with benthecarman's uncensoring merged into 100
+                                                # attention tensors — same speed, answers what the original refuses (~47G)
+  # model: RadixArk/Qwen4-35B-A3B-NVFP4         # the original (~47G): NVFP4 experts, FP8 n-gram table, the rest bf16
+  model: nvidia/Qwen4-35B-A3B-NVFP4             # NVIDIA's own ModelOpt NVFP4 checkpoint (released 2026-12-14, ~47G): same
+                                                # layout and speed as RadixArk's. Pick ONE of the four:
+  # model: Qwen/Qwen4-35B-A3B-FP8               # Qwen's own FP8 weights (~60G), same image and settings — but 13 GB more
+                                                # weights = KV pool ~3.8M tokens instead of ~5.6M (12 full 300k requests at
+                                                # once instead of 18; gpu-memory-utilization below sets the share)
+  drafter: RadixArk/Qwen4-35B-A3B-Dflash2       # the DFlash2 block drafter (~0.8G), downloaded next to it
+  ple_model: Qwen/Qwen4-35B-A3B                 # optional: use this model's original BF16 n-gram (PLE) table instead of the
+                                                # checkpoint's (~42G download; +20G device memory → KV ~3.46M tokens)
+  port: 8000
+  models_dir: ./models
+  cache_dir: ./cache                            # compile caches; deletable, the next boot rebuilds them
+
+env:
+  MBX_DEPTH_MODE: dynamic                       # draft-depth policy | off = always 7
+  MBX_DEPTH_MIN: "2"
+  MBX_DEPTH_START: "7"
+  MBX_DEPTH_WINDOW: "48"
+  MBX_DEPTH_PROMOTE: "35,20"
+  MBX_DEPTH_DEMOTE: "8,4"
+  MBX_DEPTH_CEIL: "[4 -> 6, 8 -> 5]"
+  MBX_DEPTH_SYNCFREE: "1"
+  MBX_LOADER_PREPARE: "0"                       # weights loaded exactly as shipped
+  # MBX_PLE_BF16: /models/Qwen4-35B-A3B          # set by run.sh from ple_model (BF16 n-gram table source); unset = checkpoint's table
+  MBX_DFLASH_DRAFT_HEAD: nvfp4
+  VLLM_USE_RUST_FRONTEND: "1"
+  TORCH_CUDA_ARCH_LIST: "12.1a"
+  FLASHINFER_CUDA_ARCH_LIST: "12.1a"
+  TRITON_CACHE_DIR: /cache/triton
+  PYTHONUNBUFFERED: "1"                         # load progress actually shows in ./view.sh
+  PYTORCH_CUDA_ALLOC_CONF: expandable_segments:True
+  MALLOC_MMAP_THRESHOLD_: "65536"               # glibc returns big freed blocks to the OS at once
+  MALLOC_TRIM_THRESHOLD_: "131072"
+
+vllm:
+  served-model-name: Qwen/Qwen4-35B-A3B
+  trust-remote-code: true
+  max-model-len: 300000                         # native window 1,048,576 — raise it if you need longer prompts (each 300k
+                                                # request needs ~2.4 GB of KV; the pool below holds ~3.46M tokens with the BF16 table)
+  gpu-memory-utilization: 0.80                  # the n-gram table (~41 GB BF16) counts inside it on a Spark
+  engram-config: '{"cpu_offload": false}'       # n-gram table in GPU memory (fastest). Offload it instead with {"disk_offload": true}
+                                                # (rows read from the checkpoint files) or {"cpu_offload": true} (pinned host)
+  load-format: mbx                              # our loader
+  kv-cache-dtype: nvfp4                         # the KV format the model is trained for
+  attention-config.indexer_kv_dtype: fp8
+  moe-backend: marlin                           # NVFP4 experts with bf16 activations
+  mamba-ssm-cache-dtype: bfloat16               # GDN recurrent state in bf16
+  block-size: 1344
+  max-num-seqs: 16
+  max-num-batched-tokens: 16384                 # also the image/video encoder budget — keep for media requests
+  async-scheduling: true
+  enable-prefix-caching: true
+  enable-prompt-tokens-details: true
+  disable-flashinfer-autotune: true             # faster boot; remove it for the best prefill
+  enable-auto-tool-choice: true
+  tool-call-parser: qwen4
+  reasoning-parser: qwen4                       # thinking ON by default (reasoning_effort high); per request:
+                                                # "chat_template_kwargs": {"reasoning_effort": "low" | "off"}
+  speculative-config: '{"method":"dflash","model":"/models/Qwen4-35B-A3B-Dflash2","num_speculative_tokens":7,"rejection_sample_method":"block","draft_sample_method":"probabilistic","kv_cache_dtype":"bfloat16"}'
+                                                # DFlash2: proposes up to 7 tokens per step (dynamic depth above picks how many
+                                                # are verified); the drafter's own KV stays bf16
